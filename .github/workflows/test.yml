@@ -1,4 +1,3 @@
-
 name: Bybit Spot Futures Signal Bot
 
 on:
@@ -37,80 +36,66 @@ jobs:
           from datetime import datetime, timezone
 
           API = "https://api.bybit.com"
-          TOKEN = os.environ["TOKEN"]
-          CHAT = os.environ["CHAT_ID"]
+          TOKEN = os.environ.get("TOKEN", "").strip()
+          CHAT = os.environ.get("CHAT_ID", "").strip()
           TOP = 100
+
+          if not TOKEN or not CHAT:
+              raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID GitHub secret.")
+
           session = requests.Session()
 
           def api(path, params):
-              last = None
+              last_error = None
               for attempt in range(3):
                   try:
-                      r = session.get(
-                          API + path,
-                          params=params,
-                          timeout=20
-                      )
-                      r.raise_for_status()
-                      data = r.json()
+                      response = session.get(API + path, params=params, timeout=20)
+                      response.raise_for_status()
+                      data = response.json()
                       if data.get("retCode") != 0:
-                          raise Exception(data.get("retMsg", "API error"))
+                          raise RuntimeError(data.get("retMsg", "Bybit API error"))
                       return data["result"]
-                  except Exception as e:
-                      last = e
+                  except Exception as exc:
+                      last_error = exc
                       time.sleep(1 + attempt)
-              raise last
+              raise last_error
 
           def get_symbols(category):
-              tickers = api(
-                  "/v5/market/tickers",
-                  {"category": category}
-              )["list"]
-
+              tickers = api("/v5/market/tickers", {"category": category})["list"]
               turnover = {
-                  x["symbol"]: float(x.get("turnover24h", 0))
-                  for x in tickers
+                  item["symbol"]: float(item.get("turnover24h") or 0)
+                  for item in tickers
               }
 
               instruments = []
               cursor = None
-
               while True:
-                  params = {
-                      "category": category,
-                      "limit": 1000,
-                      "status": "Trading"
-                  }
+                  params = {"category": category, "limit": 1000}
+                  if category == "linear":
+                      params["status"] = "Trading"
                   if cursor:
                       params["cursor"] = cursor
 
-                  result = api(
-                      "/v5/market/instruments-info",
-                      params
-                  )
-
-                  instruments.extend(result["list"])
+                  result = api("/v5/market/instruments-info", params)
+                  instruments.extend(result.get("list", []))
                   cursor = result.get("nextPageCursor")
-
-                  if not cursor or category == "spot":
+                  if not cursor:
                       break
 
               valid = []
               for item in instruments:
-                  symbol = item["symbol"]
+                  symbol = item.get("symbol", "")
                   if item.get("quoteCoin") != "USDT":
                       continue
-                  if category == "linear":
-                      if item.get("contractType") != "LinearPerpetual":
-                          continue
+                  if item.get("status") != "Trading":
+                      continue
+                  if category == "linear" and item.get("contractType") != "LinearPerpetual":
+                      continue
                   if turnover.get(symbol, 0) <= 0:
                       continue
                   valid.append(symbol)
 
-              valid.sort(
-                  key=lambda s: turnover.get(s, 0),
-                  reverse=True
-              )
+              valid.sort(key=lambda symbol: turnover.get(symbol, 0), reverse=True)
               return valid[:TOP]
 
           def scan(category, symbol):
@@ -121,83 +106,62 @@ jobs:
                           "category": category,
                           "symbol": symbol,
                           "interval": "15",
-                          "limit": 101
-                      }
+                          "limit": 101,
+                      },
                   )
 
-                  rows = result["list"]
-                  if len(rows) < 100:
-                      return None
-
-                  rows = sorted(rows, key=lambda x: int(x[0]))
-                  now_ms = int(time.time() * 1000)
-
-                  # Exclude unfinished candle.
-                  if int(rows[-1][0]) + 900000 > now_ms:
-                      rows = rows[:-1]
-
+                  rows = sorted(result["list"], key=lambda row: int(row[0]))
                   if len(rows) < 80:
                       return None
 
-                  df = pd.DataFrame(rows)
-                  close = pd.to_numeric(df[4])
-                  high = pd.to_numeric(df[2])
-                  low = pd.to_numeric(df[3])
-                  volume = pd.to_numeric(df[5])
+                  now_ms = int(time.time() * 1000)
+                  # Remove the currently forming 15-minute candle.
+                  if rows and int(rows[-1][0]) + 900000 > now_ms:
+                      rows = rows[:-1]
+                  if len(rows) < 80:
+                      return None
 
-                  ema20 = close.ewm(
-                      span=20, adjust=False
-                  ).mean()
-                  ema50 = close.ewm(
-                      span=50, adjust=False
-                  ).mean()
+                  frame = pd.DataFrame(rows)
+                  close = pd.to_numeric(frame[4])
+                  high = pd.to_numeric(frame[2])
+                  low = pd.to_numeric(frame[3])
+                  volume = pd.to_numeric(frame[5])
+
+                  ema20 = close.ewm(span=20, adjust=False).mean()
+                  ema50 = close.ewm(span=50, adjust=False).mean()
 
                   delta = close.diff()
-                  gain = delta.clip(lower=0).ewm(
-                      alpha=1/14, adjust=False
-                  ).mean()
-                  loss = (-delta.clip(upper=0)).ewm(
-                      alpha=1/14, adjust=False
-                  ).mean()
-
+                  gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+                  loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
                   rs = gain / loss.replace(0, float("nan"))
                   rsi = 100 - 100 / (1 + rs)
 
                   price = float(close.iloc[-1])
-                  rv = float(rsi.iloc[-1])
-                  atr = float(
-                      (high - low).tail(14).mean()
-                  )
+                  current_rsi = float(rsi.iloc[-1])
+                  atr = float((high - low).tail(14).mean())
+                  avg_volume = float(volume.iloc[-21:-1].mean())
 
-                  avg_volume = float(
-                      volume.iloc[-21:-1].mean()
-                  )
-                  if avg_volume <= 0 or atr <= 0:
+                  if pd.isna(current_rsi) or avg_volume <= 0 or atr <= 0:
                       return None
 
-                  vol_ratio = float(
-                      volume.iloc[-1] / avg_volume
-                  )
-
-                  if pd.isna(rv) or vol_ratio < 1.5:
+                  volume_ratio = float(volume.iloc[-1] / avg_volume)
+                  if volume_ratio < 1.5:
                       return None
-
-                  side = None
 
                   bullish = (
                       ema20.iloc[-1] > ema50.iloc[-1]
                       and close.iloc[-2] <= ema20.iloc[-2]
                       and close.iloc[-1] > ema20.iloc[-1]
-                      and 52 <= rv <= 68
+                      and 52 <= current_rsi <= 68
                   )
-
                   bearish = (
                       ema20.iloc[-1] < ema50.iloc[-1]
                       and close.iloc[-2] >= ema20.iloc[-2]
                       and close.iloc[-1] < ema20.iloc[-1]
-                      and 32 <= rv <= 48
+                      and 32 <= current_rsi <= 48
                   )
 
+                  side = None
                   if category == "spot" and bullish:
                       side = "BUY"
                   elif category == "linear" and bullish:
@@ -205,72 +169,57 @@ jobs:
                   elif category == "linear" and bearish:
                       side = "SHORT"
 
-                  if not side:
+                  if side is None:
                       return None
 
-                  sign = -1 if side == "SHORT" else 1
+                  direction = -1 if side == "SHORT" else 1
                   risk = 1.5 * atr
-                  sl = price - sign * risk
-                  tp = price + sign * risk * 2
+                  stop_loss = price - direction * risk
+                  take_profit = price + direction * risk * 2
 
                   return {
-                      "market": category.upper(),
+                      "market": "SPOT" if category == "spot" else "FUTURES",
                       "symbol": symbol,
                       "side": side,
                       "entry": price,
-                      "sl": sl,
-                      "tp": tp,
-                      "rsi": rv,
-                      "volume": vol_ratio
+                      "sl": stop_loss,
+                      "tp": take_profit,
+                      "rsi": current_rsi,
+                      "volume": volume_ratio,
                   }
-
               except Exception:
                   return None
 
           def telegram(message):
-              r = requests.post(
+              response = requests.post(
                   f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                  json={
-                      "chat_id": CHAT,
-                      "text": message
-                  },
-                  timeout=20
+                  json={"chat_id": CHAT, "text": message},
+                  timeout=20,
               )
-              r.raise_for_status()
+              response.raise_for_status()
+              result = response.json()
+              if not result.get("ok"):
+                  raise RuntimeError(f"Telegram API error: {result}")
 
-          now = datetime.now(timezone.utc).strftime(
-              "%Y-%m-%d %H:%M UTC"
-          )
-
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
           results = []
           errors = []
           counts = {"spot": 0, "linear": 0}
 
-          for category in ["spot", "linear"]:
+          for category in ("spot", "linear"):
               try:
                   symbols = get_symbols(category)
                   counts[category] = len(symbols)
-
                   with ThreadPoolExecutor(max_workers=6) as pool:
-                      jobs = [
-                          pool.submit(scan, category, symbol)
-                          for symbol in symbols
-                      ]
+                      futures = [pool.submit(scan, category, symbol) for symbol in symbols]
+                      for future in as_completed(futures):
+                          signal = future.result()
+                          if signal:
+                              results.append(signal)
+              except Exception as exc:
+                  errors.append(f"{category.upper()}: {str(exc)[:200]}")
 
-                      for job in as_completed(jobs):
-                          result = job.result()
-                          if result:
-                              results.append(result)
-
-              except Exception as e:
-                  errors.append(
-                      f"{category.upper()}: {str(e)[:200]}"
-                  )
-
-          results.sort(
-              key=lambda x: x["volume"],
-              reverse=True
-          )
+          results.sort(key=lambda item: item["volume"], reverse=True)
 
           lines = [
               "BYBIT 15M SIGNAL SCANNER",
@@ -278,33 +227,26 @@ jobs:
               "",
               f"Spot pairs scanned: {counts['spot']}",
               f"Futures pairs scanned: {counts['linear']}",
-              ""
+              "",
           ]
 
           if errors:
-              lines.append("SCAN ERRORS:")
-              lines.extend(errors)
-              lines.append("")
+              lines.extend(["SCAN ERRORS:", *errors, ""])
 
           if not results:
-              lines.append(
-                  "NO TRADE — no matching setup found."
-              )
+              lines.append("NO TRADE — no matching setup found.")
           else:
-              lines.append(
-                  f"MATCHING SETUPS: {len(results)}"
-              )
-
-              for s in results[:10]:
+              lines.append(f"MATCHING SETUPS: {len(results)}")
+              for signal in results[:10]:
                   lines.append(
-                      f"\n{s['market']} | {s['symbol']}"
-                      f"\nSignal: {s['side']}"
-                      f"\nEntry: {s['entry']:.8g}"
-                      f"\nStop Loss: {s['sl']:.8g}"
-                      f"\nTake Profit: {s['tp']:.8g}"
+                      f"\n{signal['market']} | {signal['symbol']}"
+                      f"\nSignal: {signal['side']}"
+                      f"\nEntry: {signal['entry']:.8g}"
+                      f"\nStop Loss: {signal['sl']:.8g}"
+                      f"\nTake Profit: {signal['tp']:.8g}"
                       f"\nRisk/Reward: 1:2"
-                      f"\nRSI: {s['rsi']:.1f}"
-                      f"\nVolume: {s['volume']:.1f}x"
+                      f"\nRSI: {signal['rsi']:.1f}"
+                      f"\nVolume: {signal['volume']:.1f}x"
                   )
 
           lines.append(
@@ -314,4 +256,5 @@ jobs:
           )
 
           telegram("\n".join(lines))
+          print("Telegram alert sent successfully.")
           PY
