@@ -1,5 +1,5 @@
 
-name: Binance Signal Bot
+name: Bybit Spot Futures Signal Bot
 
 on:
   workflow_dispatch:
@@ -10,11 +10,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: binance-scanner
+  group: market-scanner
   cancel-in-progress: false
 
 jobs:
-  signals:
+  scanner:
     runs-on: ubuntu-latest
     timeout-minutes: 14
 
@@ -22,106 +22,132 @@ jobs:
       - name: Install dependencies
         run: pip install requests pandas
 
-      - name: Scan and send signals
+      - name: Scan markets and send Telegram alert
+        shell: bash
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        shell: bash
         run: |
           python - <<'PY'
           import os
+          import time
           import requests
           import pandas as pd
-          from concurrent.futures import ThreadPoolExecutor
+          from concurrent.futures import ThreadPoolExecutor, as_completed
           from datetime import datetime, timezone
 
-          TOKEN = os.environ["TOKEN"].strip()
-          CHAT = os.environ["CHAT_ID"].strip()
-
-          SPOT = "https://api.binance.com"
-          FUTURES = "https://fapi.binance.com"
-          TOP_N = 100
-
+          API = "https://api.bybit.com"
+          TOKEN = os.environ["TOKEN"]
+          CHAT = os.environ["CHAT_ID"]
+          TOP = 100
           session = requests.Session()
 
-          def get(url, params=None):
-              last_error = None
+          def api(path, params):
+              last = None
               for attempt in range(3):
                   try:
-                      r = requests.get(url, params=params, timeout=15)
+                      r = session.get(
+                          API + path,
+                          params=params,
+                          timeout=20
+                      )
                       r.raise_for_status()
-                      return r.json()
+                      data = r.json()
+                      if data.get("retCode") != 0:
+                          raise Exception(data.get("retMsg", "API error"))
+                      return data["result"]
                   except Exception as e:
-                      last_error = e
-                      if attempt < 2:
-                          import time
-                          time.sleep(2)
-              raise last_error
+                      last = e
+                      time.sleep(1 + attempt)
+              raise last
 
-          def market_symbols(base, futures=False):
-              info_url = (
-                  base + "/fapi/v1/exchangeInfo"
-                  if futures else base + "/api/v3/exchangeInfo"
-              )
-              ticker_url = (
-                  base + "/fapi/v1/ticker/24hr"
-                  if futures else base + "/api/v3/ticker/24hr"
-              )
+          def get_symbols(category):
+              tickers = api(
+                  "/v5/market/tickers",
+                  {"category": category}
+              )["list"]
 
-              info = get(info_url)
-              tickers = get(ticker_url)
-
-              volumes = {
-                  t["symbol"]: float(t["quoteVolume"])
-                  for t in tickers
+              turnover = {
+                  x["symbol"]: float(x.get("turnover24h", 0))
+                  for x in tickers
               }
 
-              symbols = []
-              for s in info["symbols"]:
-                  if s["status"] != "TRADING":
-                      continue
-                  if s["quoteAsset"] != "USDT":
-                      continue
-                  if futures and s.get("contractType") != "PERPETUAL":
-                      continue
-                  if not futures and not s.get("isSpotTradingAllowed", True):
-                      continue
-                  if s["symbol"] in volumes:
-                      symbols.append(s["symbol"])
+              instruments = []
+              cursor = None
 
-              symbols.sort(
-                  key=lambda x: volumes.get(x, 0),
-                  reverse=True
-              )
-              return symbols[:TOP_N]
+              while True:
+                  params = {
+                      "category": category,
+                      "limit": 1000,
+                      "status": "Trading"
+                  }
+                  if cursor:
+                      params["cursor"] = cursor
 
-          def scan(base, symbol, futures=False):
-              try:
-                  endpoint = (
-                      "/fapi/v1/klines"
-                      if futures else "/api/v3/klines"
+                  result = api(
+                      "/v5/market/instruments-info",
+                      params
                   )
 
-                  rows = get(base + endpoint, {
-                      "symbol": symbol,
-                      "interval": "15m",
-                      "limit": 101
-                  })
+                  instruments.extend(result["list"])
+                  cursor = result.get("nextPageCursor")
 
+                  if not cursor or category == "spot":
+                      break
+
+              valid = []
+              for item in instruments:
+                  symbol = item["symbol"]
+                  if item.get("quoteCoin") != "USDT":
+                      continue
+                  if category == "linear":
+                      if item.get("contractType") != "LinearPerpetual":
+                          continue
+                  if turnover.get(symbol, 0) <= 0:
+                      continue
+                  valid.append(symbol)
+
+              valid.sort(
+                  key=lambda s: turnover.get(s, 0),
+                  reverse=True
+              )
+              return valid[:TOP]
+
+          def scan(category, symbol):
+              try:
+                  result = api(
+                      "/v5/market/kline",
+                      {
+                          "category": category,
+                          "symbol": symbol,
+                          "interval": "15",
+                          "limit": 101
+                      }
+                  )
+
+                  rows = result["list"]
                   if len(rows) < 100:
                       return None
 
-                  df = pd.DataFrame(rows)
+                  rows = sorted(rows, key=lambda x: int(x[0]))
+                  now_ms = int(time.time() * 1000)
 
-                  close = pd.to_numeric(df[4]).iloc[:-1]
-                  high = pd.to_numeric(df[2]).iloc[:-1]
-                  low = pd.to_numeric(df[3]).iloc[:-1]
-                  volume = pd.to_numeric(df[5]).iloc[:-1]
+                  # Exclude unfinished candle.
+                  if int(rows[-1][0]) + 900000 > now_ms:
+                      rows = rows[:-1]
+
+                  if len(rows) < 80:
+                      return None
+
+                  df = pd.DataFrame(rows)
+                  close = pd.to_numeric(df[4])
+                  high = pd.to_numeric(df[2])
+                  low = pd.to_numeric(df[3])
+                  volume = pd.to_numeric(df[5])
 
                   ema20 = close.ewm(
                       span=20, adjust=False
                   ).mean()
-
                   ema50 = close.ewm(
                       span=50, adjust=False
                   ).mean()
@@ -130,44 +156,53 @@ jobs:
                   gain = delta.clip(lower=0).ewm(
                       alpha=1/14, adjust=False
                   ).mean()
-
                   loss = (-delta.clip(upper=0)).ewm(
                       alpha=1/14, adjust=False
                   ).mean()
 
                   rs = gain / loss.replace(0, float("nan"))
-                  rsi = 100 - (100 / (1 + rs))
+                  rsi = 100 - 100 / (1 + rs)
 
-                  vol_avg = volume.iloc[-21:-1].mean()
-
-                  if pd.isna(vol_avg) or vol_avg <= 0:
-                      return None
-
-                  vol_ratio = float(volume.iloc[-1] / vol_avg)
                   price = float(close.iloc[-1])
                   rv = float(rsi.iloc[-1])
-                  atr = float((high - low).tail(14).mean())
+                  atr = float(
+                      (high - low).tail(14).mean()
+                  )
 
-                  if pd.isna(rv) or atr <= 0 or vol_ratio < 1.5:
+                  avg_volume = float(
+                      volume.iloc[-21:-1].mean()
+                  )
+                  if avg_volume <= 0 or atr <= 0:
+                      return None
+
+                  vol_ratio = float(
+                      volume.iloc[-1] / avg_volume
+                  )
+
+                  if pd.isna(rv) or vol_ratio < 1.5:
                       return None
 
                   side = None
 
-                  if (
+                  bullish = (
                       ema20.iloc[-1] > ema50.iloc[-1]
                       and close.iloc[-2] <= ema20.iloc[-2]
                       and close.iloc[-1] > ema20.iloc[-1]
                       and 52 <= rv <= 68
-                  ):
-                      side = "LONG" if futures else "BUY"
+                  )
 
-                  elif (
-                      futures
-                      and ema20.iloc[-1] < ema50.iloc[-1]
+                  bearish = (
+                      ema20.iloc[-1] < ema50.iloc[-1]
                       and close.iloc[-2] >= ema20.iloc[-2]
                       and close.iloc[-1] < ema20.iloc[-1]
                       and 32 <= rv <= 48
-                  ):
+                  )
+
+                  if category == "spot" and bullish:
+                      side = "BUY"
+                  elif category == "linear" and bullish:
+                      side = "LONG"
+                  elif category == "linear" and bearish:
                       side = "SHORT"
 
                   if not side:
@@ -175,15 +210,11 @@ jobs:
 
                   sign = -1 if side == "SHORT" else 1
                   risk = 1.5 * atr
-
                   sl = price - sign * risk
                   tp = price + sign * risk * 2
 
-                  if sl <= 0 or tp <= 0:
-                      return None
-
                   return {
-                      "market": "FUTURES" if futures else "SPOT",
+                      "market": category.upper(),
                       "symbol": symbol,
                       "side": side,
                       "entry": price,
@@ -213,31 +244,28 @@ jobs:
 
           results = []
           errors = []
-          scanned = {"Spot": 0, "Futures": 0}
+          counts = {"spot": 0, "linear": 0}
 
-          for base, futures in [
-              (SPOT, False),
-              (FUTURES, True)
-          ]:
-              name = "Futures" if futures else "Spot"
-
+          for category in ["spot", "linear"]:
               try:
-                  symbols = market_symbols(base, futures)
-                  scanned[name] = len(symbols)
+                  symbols = get_symbols(category)
+                  counts[category] = len(symbols)
 
                   with ThreadPoolExecutor(max_workers=6) as pool:
-                      tasks = [
-                          pool.submit(scan, base, symbol, futures)
+                      jobs = [
+                          pool.submit(scan, category, symbol)
                           for symbol in symbols
                       ]
 
-                      for task in tasks:
-                          result = task.result()
+                      for job in as_completed(jobs):
+                          result = job.result()
                           if result:
                               results.append(result)
 
               except Exception as e:
-                  errors.append(f"{name}: {str(e)[:250]}")
+                  errors.append(
+                      f"{category.upper()}: {str(e)[:200]}"
+                  )
 
           results.sort(
               key=lambda x: x["volume"],
@@ -245,11 +273,11 @@ jobs:
           )
 
           lines = [
-              "BINANCE 15M SCANNER",
+              "BYBIT 15M SIGNAL SCANNER",
               now,
               "",
-              f"Spot scanned: {scanned['Spot']}",
-              f"Futures scanned: {scanned['Futures']}",
+              f"Spot pairs scanned: {counts['spot']}",
+              f"Futures pairs scanned: {counts['linear']}",
               ""
           ]
 
@@ -264,7 +292,7 @@ jobs:
               )
           else:
               lines.append(
-                  f"CONFIRMED SETUPS: {len(results)}"
+                  f"MATCHING SETUPS: {len(results)}"
               )
 
               for s in results[:10]:
@@ -280,8 +308,9 @@ jobs:
                   )
 
           lines.append(
-              "\n15m indicator-based signals. "
-              "Not guaranteed profit. Verify before trading."
+              "\nSource: Bybit public market data."
+              "\nSignals are not guaranteed profit."
+              "\nVerify prices before placing Binance orders."
           )
 
           telegram("\n".join(lines))
