@@ -1,40 +1,207 @@
-name: Telegram Test
+name: Binance Signal Bot
 
 on:
   workflow_dispatch:
   schedule:
     - cron: '*/15 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binance-scanner
+  cancel-in-progress: false
+
 jobs:
-  test:
+  signals:
     runs-on: ubuntu-latest
+    timeout-minutes: 14
+
     steps:
-      - name: Send message
+      - name: Install dependencies
+        run: pip install requests pandas
+
+      - name: Scan and send signals
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        shell: python
         run: |
-          python - <<'PY'
           import os
-          import re
-          import urllib.request
-          import urllib.parse
+          import requests
+          import pandas as pd
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timezone
 
-          token = os.environ["TOKEN"].strip()
-          chat_id = os.environ["CHAT_ID"].strip()
+          TOKEN = os.environ["TOKEN"].strip()
+          CHAT = os.environ["CHAT_ID"].strip()
 
-          if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
-              raise ValueError("Invalid Telegram token format")
+          SPOT = "https://api.binance.com"
+          FUTURES = "https://fapi.binance.com"
 
-          if not re.fullmatch(r"-?\d+", chat_id):
-              raise ValueError("Invalid Chat ID format")
+          def get(url, params=None):
+              for attempt in range(3):
+                  try:
+                      r = requests.get(url, params=params, timeout=12)
+                      r.raise_for_status()
+                      return r.json()
+                  except Exception:
+                      if attempt == 2:
+                          raise
 
-          url = f"https://api.telegram.org/bot{token}/sendMessage"
+          def market_symbols(base, futures=False):
+              data = get(base + "/api/v3/exchangeInfo" if not futures else base + "/fapi/v1/exchangeInfo")
+              symbols = []
+              for s in data["symbols"]:
+                  if s["status"] != "TRADING":
+                      continue
+                  if s["quoteAsset"] != "USDT":
+                      continue
+                  if futures and s.get("contractType") != "PERPETUAL":
+                      continue
+                  if not futures and not s.get("isSpotTradingAllowed", True):
+                      continue
+                  symbols.append(s["symbol"])
+              return symbols
 
-          data = urllib.parse.urlencode({
-              "chat_id": chat_id,
-              "text": "Binance Signal Bot connected successfully"
-          }).encode()
+          def scan(base, symbol, futures=False):
+              try:
+                  endpoint = "/fapi/v1/klines" if futures else "/api/v3/klines"
+                  rows = get(base + endpoint, {
+                      "symbol": symbol,
+                      "interval": "15m",
+                      "limit": 101
+                  })
 
-          with urllib.request.urlopen(url, data=data) as response:
-              print("Message sent:", response.status)
-          PY
+                  if len(rows) < 100:
+                      return None
+
+                  df = pd.DataFrame(rows)
+                  close = pd.to_numeric(df[4])
+                  high = pd.to_numeric(df[2])
+                  low = pd.to_numeric(df[3])
+                  volume = pd.to_numeric(df[5])
+
+                  # Last candle may still be open.
+                  close = close.iloc[:-1]
+                  high = high.iloc[:-1]
+                  low = low.iloc[:-1]
+                  volume = volume.iloc[:-1]
+
+                  ema20 = close.ewm(span=20, adjust=False).mean()
+                  ema50 = close.ewm(span=50, adjust=False).mean()
+
+                  delta = close.diff()
+                  gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+                  loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+                  rsi = 100 - 100 / (1 + gain / loss.replace(0, float("nan")))
+
+                  vol_avg = volume.iloc[-21:-1].mean()
+                  if vol_avg <= 0:
+                      return None
+
+                  vol_ratio = volume.iloc[-1] / vol_avg
+                  price = float(close.iloc[-1])
+                  rv = float(rsi.iloc[-1])
+                  atr = (high - low).tail(14).mean()
+
+                  if pd.isna(rv) or atr <= 0 or vol_ratio < 1.5:
+                      return None
+
+                  side = None
+
+                  if (
+                      ema20.iloc[-1] > ema50.iloc[-1]
+                      and close.iloc[-2] <= ema20.iloc[-2]
+                      and close.iloc[-1] > ema20.iloc[-1]
+                      and 52 <= rv <= 68
+                  ):
+                      side = "LONG" if futures else "BUY"
+
+                  elif (
+                      futures
+                      and ema20.iloc[-1] < ema50.iloc[-1]
+                      and close.iloc[-2] >= ema20.iloc[-2]
+                      and close.iloc[-1] < ema20.iloc[-1]
+                      and 32 <= rv <= 48
+                  ):
+                      side = "SHORT"
+
+                  if not side:
+                      return None
+
+                  risk = 1.5 * atr
+                  sign = 1 if side in ("LONG", "BUY") else -1
+
+                  sl = price - sign * risk
+                  tp = price + sign * risk * 2
+
+                  if min(sl, tp) <= 0:
+                      return None
+
+                  return {
+                      "market": "FUTURES" if futures else "SPOT",
+                      "symbol": symbol,
+                      "side": side,
+                      "entry": price,
+                      "sl": sl,
+                      "tp": tp,
+                      "rsi": rv,
+                      "volume": vol_ratio
+                  }
+
+              except Exception:
+                  return None
+
+          def telegram(message):
+              r = requests.post(
+                  f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                  json={"chat_id": CHAT, "text": message},
+                  timeout=20
+              )
+              r.raise_for_status()
+
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          results = []
+          errors = []
+
+          for base, futures in [(SPOT, False), (FUTURES, True)]:
+              try:
+                  symbols = market_symbols(base, futures)
+                  with ThreadPoolExecutor(max_workers=8) as pool:
+                      for result in pool.map(
+                          lambda s: scan(base, s, futures),
+                          symbols
+                      ):
+                          if result:
+                              results.append(result)
+              except Exception:
+                  errors.append("Futures" if futures else "Spot")
+
+          results.sort(key=lambda x: x["volume"], reverse=True)
+
+          lines = [f"BINANCE 15M SCANNER\n{now}\n"]
+
+          if errors:
+              lines.append("Scan incomplete: " + ", ".join(errors))
+
+          if not results:
+              lines.append("NO TRADE — no matching setup found.")
+          else:
+              lines.append(f"Matching setups: {len(results)}")
+              for s in results[:5]:
+                  lines.append(
+                      f"\n{s['market']} | {s['symbol']} | {s['side']}"
+                      f"\nEntry: {s['entry']:.8g}"
+                      f"\nSL: {s['sl']:.8g}"
+                      f"\nTP: {s['tp']:.8g}"
+                      f"\nRisk/Reward: 1:2"
+                      f"\nRSI: {s['rsi']:.1f}"
+                      f"\nVolume: {s['volume']:.1f}x"
+                  )
+
+          lines.append(
+              "\nIndicator signals only. No guaranteed profit."
+          )
+
+          telegram("\n".join(lines))
