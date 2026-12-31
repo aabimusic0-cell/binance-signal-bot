@@ -176,7 +176,7 @@ jobs:
                           if result:
                               results.append(result)
               except Exception as e:
-    errors.append(f"{'Futures' if futures else 'Spot'}: {str(e)[:200]}")
+                  errors.append(f"{'Futures' if futures else 'Spot'}: {str(e)[:200]}")
           results.sort(key=lambda x: x["volume"], reverse=True)
 
           lines = [f"BINANCE 15M SCANNER\n{now}\n"]
